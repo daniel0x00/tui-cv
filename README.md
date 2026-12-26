@@ -32,6 +32,19 @@ Build all public outputs:
 python3 build.py tui md pdf --max-pages 1
 ```
 
+For faster local rebuilds, add `--incremental` to the PDF target. Run the
+same command again after editing the TUI or Markdown:
+
+```sh
+python3 build.py tui md pdf --incremental
+```
+
+The first run renders the PDF and saves fingerprints in the ignored `build/`
+directory. Later runs can skip Chrome when the print HTML, local images,
+exporter, Chrome executable path, size and modification time, and PDF still
+match. The page limit is checked on every run. Omit `--incremental` for
+release builds or after changing system fonts.
+
 Generated files are:
 
 - `index.html`

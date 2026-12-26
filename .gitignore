@@ -41,3 +41,6 @@ build/
 .vscode/
 *.swp
 *.swo
+
+# Local source photo, unused by the site
+/IMG_1308.jpg

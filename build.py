@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 from copy import deepcopy
+from hashlib import sha256
 import json
 import re
 import shutil
@@ -20,6 +21,7 @@ import subprocess
 import sys
 from html import escape, unescape
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 HERE = Path(__file__).resolve().parent
 CONFIG = HERE / "config.json"
@@ -597,19 +599,78 @@ def find_chrome(explicit: str | None) -> str:
     raise ValueError("error: Google Chrome/Chromium not found — pass --chrome /path/to/chrome")
 
 
-def count_pdf_pages(pdf_path: Path) -> int:
-    return max(len(re.findall(rb"/Type\s*/Page\b(?!s)", pdf_path.read_bytes())), 1)
+def pdf_cache_key(html: str, chrome: str) -> str | None:
+    """Only reuse prints with inline styles and simple local image sources."""
+    if re.search(r"@import|url\s*\(|<(?:link|script|base|object|svg)\b|srcset\s*=", html, re.I):
+        return None
+    sources = re.findall(r'\bsrc\s*=\s*"([^"]*)"', html, re.I)
+    if len(sources) != len(re.findall(r"\bsrc\s*=", html, re.I)):
+        return None
+    renderer = Path(shutil.which(chrome) or chrome).resolve()
+    info = renderer.stat()
+    exporter = sha256(Path(__file__).read_bytes()).hexdigest()
+    inputs = [html, str(renderer), info.st_size, info.st_mtime_ns, exporter]
+    for source in sources:
+        if not SAFE_BASENAME_RE.fullmatch(source) or not (HERE / source).is_file():
+            return None
+        inputs.append(sha256((HERE / source).read_bytes()).hexdigest())
+    return sha256(json.dumps(inputs).encode()).hexdigest()
+
+
+def validate_pdf(data: bytes, max_pages: int) -> int:
+    pages = len(re.findall(rb"/Type\s*/Page\b", data))
+    if not data.startswith(b"%PDF-") or not data.rstrip().endswith(b"%%EOF") or not pages:
+        raise ValueError("error: Chrome produced an incomplete or invalid PDF")
+    if pages > max_pages:
+        raise ValueError(f"error: PDF has {pages} pages, max allowed is {max_pages} — trim content in config.json or lower --skills/--honours")
+    return pages
+
+
+def export_pdf(chrome: str, html: str, output: Path, args: argparse.Namespace) -> tuple[bytes, int]:
+    # Chrome can exit successfully without writing. Never validate the old PDF.
+    with TemporaryDirectory(dir=HERE) as tmp:
+        candidate = Path(tmp) / output.name
+        PRINT_HTML.write_text(html, encoding="utf-8")
+        try:
+            result = subprocess.run(
+                [chrome, "--headless=new", "--disable-gpu", "--no-pdf-header-footer",
+                 f"--print-to-pdf={candidate}", PRINT_HTML.as_uri()],
+                capture_output=True, text=True, timeout=120,
+            )
+        finally:
+            if not args.keep_html:
+                PRINT_HTML.unlink(missing_ok=True)
+        if result.returncode != 0 or not candidate.is_file():
+            raise ValueError(f"error: chrome pdf export failed\n{result.stderr[-2000:]}")
+        data = candidate.read_bytes()
+        pages = validate_pdf(data, args.max_pages)
+        candidate.replace(output)
+    return data, pages
 
 
 def build_pdf(cfg: dict, args: argparse.Namespace) -> None:
-    chrome, output = find_chrome(args.chrome), HERE / f'{cfg["outputs"]["pdf"]["filename"]}.pdf'
-    PRINT_HTML.write_text(render_pdf_html(cfg, args.skills, args.honours), encoding="utf-8")
-    result = subprocess.run([chrome, "--headless=new", "--disable-gpu", "--no-pdf-header-footer", f"--print-to-pdf={output}", PRINT_HTML.as_uri()], capture_output=True, text=True, timeout=120)
-    if not args.keep_html: PRINT_HTML.unlink(missing_ok=True)
-    if result.returncode != 0 or not output.exists(): raise ValueError(f"error: chrome pdf export failed\n{result.stderr[-2000:]}")
-    pages = count_pdf_pages(output)
-    print(f"wrote {output} ({output.stat().st_size / 1024:.0f} KB, {pages} page{'s' if pages != 1 else ''})")
-    if pages > args.max_pages: raise ValueError(f"error: PDF has {pages} pages, max allowed is {args.max_pages} — trim content in config.json or lower --skills/--honours")
+    chrome = find_chrome(args.chrome)
+    output = HERE / f'{cfg["outputs"]["pdf"]["filename"]}.pdf'
+    html = render_pdf_html(cfg, args.skills, args.honours)
+    key = pdf_cache_key(html, chrome) if args.incremental else None
+    stamp = HERE / "build" / f"{output.name}.sha256"
+    cached = False
+    if key and stamp.is_file() and output.is_file():
+        data = output.read_bytes()
+        cached = stamp.read_bytes() == f"{key} {sha256(data).hexdigest()}".encode()
+    if cached:
+        pages = validate_pdf(data, args.max_pages)
+        if args.keep_html:
+            PRINT_HTML.write_text(html, encoding="utf-8")
+        else:
+            PRINT_HTML.unlink(missing_ok=True)
+    else:
+        data, pages = export_pdf(chrome, html, output, args)
+        if key:
+            stamp.parent.mkdir(exist_ok=True)
+            stamp.write_bytes(f"{key} {sha256(data).hexdigest()}".encode())
+    action = "reused" if cached else "wrote"
+    print(f"{action} {output} ({len(data) / 1024:.0f} KB, {pages} page{'s' if pages != 1 else ''})")
 
 
 def main() -> None:
@@ -617,13 +678,14 @@ def main() -> None:
     parser.add_argument("targets", nargs="*", choices=VALID_TARGETS, help="outputs to build")
     parser.add_argument("--check", action="store_true", help="validate config.json only; write nothing")
     parser.add_argument("--chrome", help="path to Chrome/Chromium (pdf target only)")
+    parser.add_argument("--incremental", action="store_true", help="reuse a matching local PDF on repeat builds")
     parser.add_argument("--keep-html", action="store_true", help="keep .cv-print.html (pdf target only)")
     parser.add_argument("--max-pages", type=int, default=None, help="maximum PDF pages (default: 1; pdf target only)")
     parser.add_argument("--skills", type=int, default=None, help="PDF skill domains (default: outputs.pdf.skillsLimit; pdf target only)")
     parser.add_argument("--honours", type=int, default=None, help="PDF honours (default: 4; pdf target only)")
     args = parser.parse_args()
     if not args.check and not args.targets: parser.error("specify at least one target: tui, md, or pdf")
-    pdf_options = (args.chrome, args.keep_html, args.max_pages, args.skills, args.honours)
+    pdf_options = (args.chrome, args.incremental, args.keep_html, args.max_pages, args.skills, args.honours)
     if any(value is not None and value is not False for value in pdf_options) and "pdf" not in args.targets and not args.check:
         parser.error("PDF options require the pdf target")
     if len(set(args.targets)) != len(args.targets): parser.error("each target may be specified only once")
